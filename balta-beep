@@ -1,0 +1,177 @@
+#!/bin/sh
+# balta-beep <event>: a headless BALTA server talks through the PC speaker (the console bell) because it has no display.
+# Every sound is a short melody; the shape tells the meaning: RISING = good / came up, FALLING = went down / bad, FAST ALTERNATING = urgent.
+#   balta-beep help     the legend       balta-beep demo    plays every sound once, with its name       balta-beep report   the status report (see below)
+#   balta-beep mute | unmute             quiet hours: only urgent sounds (emergencies, a service down, a warning, a failed update) still play
+# Needs root (it writes to the console); run as an ordinary user it asks sudo (install.sh adds a rule for exactly this command).
+# Settings live in /etc/balta-beep.conf (see the README): which services and checks the boot report listens to.
+# Older names still work so the Balta Hive keeps running: HIVE_BEEP_* variables, HIVE_STATUS_FILE, and the program name hive-beep (a link).
+[ "$(id -u)" = 0 ] || [ -n "${BALTA_BEEP_NOROOT:-}" ] || [ -n "${HIVE_BEEP_NOROOT:-}" ] || exec sudo -n "$0" "$@"
+
+: "${BALTA_BEEP_NOROOT:=${HIVE_BEEP_NOROOT:-}}"
+CONF=${BALTA_BEEP_CONF:-${HIVE_BEEP_CONF:-/etc/balta-beep.conf}}
+[ -r "$CONF" ] && . "$CONF"   # BEEP_CHECKS, BEEP_STATUS_FILE (see the README)
+BEEP_STATUS_FILE=${BEEP_STATUS_FILE:-${HIVE_STATUS_FILE:-}}
+EVENT=${1:-help}
+STATE=${BALTA_BEEP_STATE:-${HIVE_BEEP_STATE:-/run/balta-beep}}
+TTY=${BALTA_BEEP_TTY:-${HIVE_BEEP_TTY:-/dev/tty0}}
+STATUS=${BEEP_STATUS_FILE:-/nonexistent}
+MUTE=${BALTA_BEEP_MUTE:-/etc/balta-beep.mute}
+SLEEP=${BALTA_BEEP_SLEEP:-${HIVE_BEEP_SLEEP:-sleep}}
+mkdir -p "$STATE" 2>/dev/null
+
+# notes (Hz)
+C4=262; G4=392; Ab4=415; A4=440; E4=330; F4=349; C5=523; E5=659; G5=784; A5=880; B5=988; C6=1047; E6=1319; G6=1568
+
+# n FREQ MS  : one tone, then a short gap
+n() {
+    printf '\033[10;%s]\033[11;%s]\a' "$1" "$2" >> "$TTY" 2>/dev/null
+    t=$(($2 + 45))
+    $SLEEP "$((t / 1000)).$(printf '%03d' $((t % 1000)))"
+}
+rest() { $SLEEP "$1"; }
+restore() { printf '\033[10;750]\033[11;125]' >> "$TTY" 2>/dev/null; }
+
+urgent() { case "$1" in emergency-critical | emergency-high | svc-down | warn | update-fail) return 0 ;; esac; return 1; }
+now() { date +%s; }
+uptime_s() { cut -d. -f1 /proc/uptime 2>/dev/null || echo 9999; }
+
+play() {
+    case "$1" in
+        boot)               n $C5 90; n $E5 90; n $G5 90; n $C6 220 ;;                     # the PC has started: rising arpeggio
+        shutdown)           n $C6 90; n $G5 90; n $E5 90; n $C5 260 ;;                     # shutting down: falling arpeggio
+        net-up)             n $E5 80; n $A5 140 ;;                                         # the network came up
+        net-down)           n $A4 120; n $E4 260 ;;                                        # the network went down
+        svc-up | up | ok)   n $G5 90; n $C6 160 ;;                                         # a service started
+        svc-down | fail)    n $C5 300; n $Ab4 300; n $F4 600 ;;                            # a service stopped badly: slow falling minor
+        wa-qr)              n $A5 70; n $A5 70; n $A5 70 ;;                                # app sound (Balta Hive): WhatsApp wants the QR code scanned (triplet, repeats every 15 min)
+        wa-ok)              n $C5 70; n $E5 70; n $G5 70; n $C6 70; n $E6 200 ;;           # WhatsApp connected: bright run up
+        wa-lost)            n $G4 160; n $E4 320 ;;                                        # WhatsApp connection dropped (retrying)
+        wa-logout)          n $E4 400; n $E4 400; n $C4 700 ;;                             # WhatsApp was unlinked: it needs the QR again
+        emergency-critical) i=0; while [ $i -lt 10 ]; do n $G6 110; n $C6 110; i=$((i + 1)); done ;;   # siren, long
+        emergency-high)     i=0; while [ $i -lt 4 ]; do n $E6 120; n $A5 120; i=$((i + 1)); done ;;     # siren, short
+        emergency-resolved) n $C5 100; n $G5 220 ;;                                        # an emergency was closed: calm
+        sync-fail | alert)  n $A5 120; n $E4 200; n $A5 120; n $E4 200 ;;                  # the superapp cannot be reached (alert = old name)
+        sync-ok)            n $E5 80; n $A5 80; n $C6 200 ;;                               # the superapp is reachable again
+        update-start)       n $C5 60; n $C5 60 ;;                                          # an update has begun (two ticks)
+        update-ok)          n $C5 80; n $G5 80; n $C6 80; n $G5 80; n $C6 260 ;;           # updated and running
+        update-fail)        n $C5 250; n $Ab4 250; n $F4 250; n $C4 700 ;;                 # the update failed and was rolled back
+        ssh-login)          n $E6 40 ;;                                                    # someone logged in over SSH (opt-in)
+        warn)               n $G5 150; n $C5 150; n $G5 150; n $C5 150; n $G5 150; n $C5 300 ;;  # disk / memory / temperature warning
+        tick | ping)        n 750 100 ;;
+        *) return 1 ;;
+    esac
+    restore
+    return 0
+}
+
+help_text() {
+    cat <<'TXT'
+Rising = good, falling = bad, fast alternating = urgent.
+System sounds (made by the installed hooks):
+  boot                 rising arpeggio, then ~45 s later the REPORT (below)
+  shutdown             falling arpeggio
+  net-up / net-down    two notes up / two notes down (network connected / lost)
+  svc-up / svc-down    short up pair / slow falling minor (a watched service started / stopped badly)
+  warn                 six alternating mid notes (disk, memory or temperature)
+  update-start         two ticks;  update-ok  rising five;  update-fail  slow falling four
+  ssh-login            one high tick (opt-in)
+Application sounds (any program can play them; the Balta Hive uses these):
+  wa-qr                three quick high pings: scan the WhatsApp QR (repeats every 15 min)
+  wa-ok                bright five-note run: WhatsApp connected
+  wa-lost / wa-logout  low pair (retrying) / long low notes (unlinked, needs the QR again)
+  emergency-high       fast two-tone siren x4;   emergency-critical  the same, x10 (always plays)
+  emergency-resolved   calm low-high
+  sync-fail / sync-ok  high-low-high-low (a remote service unreachable) / rising three (back)
+REPORT after boot, one tone per part: 1 the network, then one per check in BEEP_CHECKS (/etc/balta-beep.conf), in that order.
+  high short beep = ok, long low note = not ok. Then a closing chime: rising = everything ok, falling = something is not.
+Quiet hours: balta-beep mute (only emergencies, a service down, warnings and a failed update still play); balta-beep unmute.
+TXT
+}
+
+status_value() { [ -r "$STATUS" ] && sed -n "s/^$1=//p" "$STATUS" 2>/dev/null | tail -n 1; }
+
+# One check is one or more conditions joined with "+" (all must hold). A condition is one of:
+#   service:NAME          the systemd unit is active
+#   url:URL               the address answers with a success status within 3 seconds
+#   status:KEY=VALUE      KEY=VALUE is in the status file (BEEP_STATUS_FILE, written by the program that plays sounds)
+#   optional:KEY=VALUE    like status:, but the whole check is skipped when KEY is not set at all (the report stays short when a feature is unused)
+check_ok() {   # prints ok, bad or skip
+    rest_=$1; res=ok
+    while [ -n "$rest_" ]; do
+        case "$rest_" in *+*) c=${rest_%%+*}; rest_=${rest_#*+} ;; *) c=$rest_; rest_= ;; esac
+        case "$c" in
+            service:*) systemctl is-active --quiet "${c#service:}" || res=bad ;;
+            url:*) curl -fs -m 3 -o /dev/null "${c#url:}" || res=bad ;;
+            status:*) kv=${c#status:}; [ "$(status_value "${kv%%=*}")" = "${kv#*=}" ] || res=bad ;;
+            optional:*) kv=${c#optional:}; v=$(status_value "${kv%%=*}")
+                if [ -z "$v" ]; then echo skip; return; fi
+                [ "$v" = "${kv#*=}" ] || res=bad ;;
+        esac
+    done
+    echo "$res"
+}
+
+report() {
+    bad=0
+    tick() { if [ "$1" = ok ]; then n $A5 80; else n $E4 380; bad=1; fi; rest 0.25; }
+    gw=$(ip route 2>/dev/null | awk '/^default/ {print $3; exit}')
+    if [ -n "$gw" ] && ping -c1 -W2 "$gw" >/dev/null 2>&1; then tick ok; else tick bad; fi
+    for chk in ${BEEP_CHECKS:-}; do
+        r=$(check_ok "$chk")
+        [ "$r" = skip ] || tick "$r"
+    done
+    rest 0.3
+    if [ "$bad" = 0 ]; then n $G5 100; n $C6 250; else n $E5 150; n $Ab4 150; n $F4 400; fi
+    restore
+}
+
+health() {   # run by balta-beep-health.timer: warns once per problem until it clears
+    check() {   # name, is_bad
+        if [ "$2" = 1 ]; then [ -e "$STATE/warn-$1" ] || { : > "$STATE/warn-$1"; WARN=1; }; else rm -f "$STATE/warn-$1"; fi
+    }
+    WARN=0
+    use=$(df --output=pcent / 2>/dev/null | tail -n 1 | tr -dc '0-9')
+    check disk "$([ "${use:-0}" -ge 90 ] && echo 1 || echo 0)"
+    avail=$(awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo 2>/dev/null)
+    check mem "$([ "${avail:-9999}" -lt 400 ] && echo 1 || echo 0)"
+    hot=0
+    for z in /sys/class/thermal/thermal_zone*/temp; do [ -r "$z" ] && [ "$(cat "$z")" -ge 90000 ] && hot=1; done
+    check temp "$hot"
+    [ "$WARN" = 1 ] && exec "$0" warn
+    return 0
+}
+
+case "$EVENT" in
+    help | -h | --help) help_text; exit 0 ;;
+    demo)
+        for e in boot shutdown net-up net-down svc-up svc-down wa-qr wa-ok wa-lost wa-logout emergency-high emergency-critical emergency-resolved sync-fail sync-ok update-start update-ok update-fail warn; do
+            echo "$e"; play "$e"; sleep 1.4
+        done
+        exit 0 ;;
+    mute) : > "$MUTE"; echo "muted (urgent sounds still play)"; exit 0 ;;
+    unmute) rm -f "$MUTE"; echo "unmuted"; exit 0 ;;
+    health) health; exit 0 ;;
+esac
+
+# ---- one sound at a time: a second one waits for the first (but not for long)
+exec 9>"$STATE/lock"
+command -v flock >/dev/null 2>&1 && { flock -w 90 9 || exit 0; }
+
+if [ "$EVENT" = report ]; then report; exit 0; fi
+
+# quiet hours: only the urgent ones
+if [ -e "$MUTE" ] && ! urgent "$EVENT"; then exit 0; fi
+# a restart caused by an update, and the Wi-Fi / services of a fresh boot, are covered by their own sounds / the report
+case "$EVENT" in
+    svc-up | up) q=$(cat "$STATE/quiet-until" 2>/dev/null || echo 0); [ "$(now)" -lt "$q" ] && exit 0; [ "$(uptime_s)" -lt 90 ] && exit 0 ;;
+    net-up) [ "$(uptime_s)" -lt 60 ] && exit 0 ;;
+    update-start) echo $(($(now) + 120)) > "$STATE/quiet-until" ;;
+esac
+# the same sound is not repeated within a few seconds (a flapping link), except the urgent ones
+if ! urgent "$EVENT" && [ -z "${BALTA_BEEP_FORCE:-${HIVE_BEEP_FORCE:-}}" ]; then
+    last=$(cat "$STATE/last-$EVENT" 2>/dev/null || echo 0)
+    [ $(($(now) - last)) -lt "${BALTA_BEEP_COOLDOWN:-${HIVE_BEEP_COOLDOWN:-8}}" ] && exit 0
+    now > "$STATE/last-$EVENT"
+fi
+play "$EVENT" || { echo "balta-beep: unknown event '$EVENT' (balta-beep help)" >&2; exit 2; }
